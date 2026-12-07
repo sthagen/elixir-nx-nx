@@ -59,6 +59,8 @@ defmodule EXLA.Defn do
     {executable, {used_inputs, outputs, outfeed, _input_typespecs?}} =
       compile(key, vars, fun, compile_options, 0, [], callback)
 
+    executable = bind_device(executable, compile_options)
+
     case compile_options[:module_compilation] do
       :to_mlir ->
         throw({:mlir_module, executable.ref, MapSet.new(Map.keys(used_inputs)), outputs})
@@ -127,7 +129,8 @@ defmodule EXLA.Defn do
       callback_pid_value: callback_pid_value
     }
 
-    {res, cache} = recur_flatten(expr, state, new_cache(outfeed))
+    cache = lower_io_calls_in_order(expr, state, new_cache(outfeed))
+    {res, cache} = recur_flatten(expr, state, cache)
     outfeed = cache |> get_outfeed() |> Outfeed.close(function)
     Value.func_return(function, res)
     outfeed
@@ -230,6 +233,21 @@ defmodule EXLA.Defn do
   defp run_key(%{client: %{platform: :host}, device_id: device_id}), do: [:host | device_id]
   defp run_key(%{client: %{ref: ref}, device_id: device_id}), do: [ref | device_id]
 
+  # Single-device host executables are compiled as portable, so one compilation
+  # can run on any host device; only the device it runs on varies per call.
+  defp bind_device(%{client: %{platform: :host}, device_id: id, mesh: nil} = executable, options)
+       when id >= 0 do
+    %{
+      executable
+      | device_id: Keyword.get(options, :device_id, executable.client.default_device_id)
+    }
+  end
+
+  defp bind_device(executable, _options), do: executable
+
+  defp device_agnostic(options, %{platform: :host}, nil), do: Keyword.delete(options, :device_id)
+  defp device_agnostic(options, _client, _mesh), do: options
+
   ## Compile
 
   defp compile(
@@ -328,7 +346,10 @@ defmodule EXLA.Defn do
       end
 
       outfeed = Outfeed.new(hooks, defined_io_calls)
-      comp_key = {ref, client.name, outfeed.used_io_call_names, lazy_transfers, options}
+
+      comp_key =
+        {ref, client.name, outfeed.used_io_call_names, lazy_transfers,
+         device_agnostic(options, client, mesh)}
 
       {comp_time, {evaled, {xla_time, executable, inputs_and_typespecs, outfeed}}} =
         :timer.tc(fn ->
@@ -786,21 +807,29 @@ defmodule EXLA.Defn do
          %{client: client, builder: %Function{}} = state,
          cache
        ) do
-    {call_args, cache} = Enum.map_reduce(in_args, cache, &recur_operator(&1, state, &2))
+    # A container argument contributes its tensors to the compiled function's
+    # parameters in traversal order, matching the body's parameter positions.
+    {call_args, cache} =
+      in_args
+      |> Composite.flatten_list()
+      |> Enum.map_reduce(cache, &recur_operator(&1, state, &2))
 
     case EXLA.CustomCall.call(struct, out, in_args, client) do
       :skip ->
         default_block_implementation(struct, call_args, out, state, cache)
 
       {:ok, %CustomCallSpec{} = spec} ->
-        dictionary_entries =
-          case spec.attributes do
-            list when is_list(list) ->
+        backend_config =
+          case spec do
+            %{attributes: list} when is_list(list) ->
               list
 
-            other ->
+            %{attributes: config, api_version: version} when is_binary(config) and version < 4 ->
+              config
+
+            %{attributes: other} ->
               raise ArgumentError,
-                    "EXLA.CustomCall.Spec attributes must be a list of {binary_key, binary_attr} pairs, got: #{inspect(other)}"
+                    "EXLA.CustomCall.Spec attributes must be a list of {binary_key, binary_attr} pairs, or a binary with an api_version below 4, got: #{inspect(other)} with api_version #{inspect(spec.api_version)}"
           end
 
         mlir_attributes =
@@ -823,8 +852,9 @@ defmodule EXLA.Defn do
             call_args,
             out_typespecs,
             spec.call_target_name,
-            dictionary_entries,
-            mlir_attributes
+            backend_config,
+            mlir_attributes,
+            spec.api_version
           )
           |> wrap_tuple_result(out)
 
@@ -866,8 +896,15 @@ defmodule EXLA.Defn do
       raise "internal bug: io_call callback pid operand is missing"
     end
 
+    # Independent io_calls have no data dependency, so the compiler may run them in any
+    # order. Tie this one to the output of the previous io_call to keep the defined order.
+    [callback_pid_value | arg_values] =
+      order_after_last_io_call([callback_pid_value | arg_values], cache)
+
     aliased_outputs =
       Value.host_callback([callback_pid_value | arg_values], leaf_typespecs, id, num_aliased)
+
+    cache = put_last_io_call(cache, aliased_outputs)
 
     {wrap_tuple_result(aliased_outputs, io_call_expr), cache}
   end
@@ -997,6 +1034,8 @@ defmodule EXLA.Defn do
     {call_body, cache} =
       block_computation(block_subfunction_description(struct), call_args, expr, state, cache)
 
+    call_args = [state.callback_pid_value | call_args]
+
     if token = get_token(cache) do
       typespecs = [Typespec.token() | container_to_typespecs(expr)]
       [token | result] = Value.call(state.builder, [token | call_args], call_body, typespecs)
@@ -1081,6 +1120,17 @@ defmodule EXLA.Defn do
 
   ## to_operator others
 
+  defp to_operator(:metadata, [op, %{barrier: true}], _ans, _state) do
+    case op do
+      %Value{} ->
+        [value] = Value.optimization_barrier([op])
+        value
+
+      op when is_tuple(op) ->
+        Value.optimization_barrier(Tuple.to_list(op))
+    end
+  end
+
   defp to_operator(:metadata, [op, _metadata], _ans, _state) do
     case op do
       %Value{} ->
@@ -1119,41 +1169,65 @@ defmodule EXLA.Defn do
     )
   end
 
+  # XLA on CUDA rejects complex convolutions, so we split them into real
+  # ones, as Torchx does. A convolution is a sliding dot product, so we can
+  # decompose the dot product of a complex-valued pair of tensors into dot
+  # products of their real and imaginary components.
+  #
+  # For example, given a tensor v = [a1+b1i c1+d1i] and a
+  # kernel k = [a2+b2i c2+d2i], we can expand the dot product into
+  # (a1+b1i)(a2+b2i) + (c1+d1i)(c2+d2i)
+  # = (a1a2 - b1b2) + (a1b2+a2b1)i + (c1c2 - d1d2) + (c1d2+c2d1)i
+  # = (a1a2 + c1c2) - (b1b2 + d1d2) + i[(a1b2 + c1d2) + (a2b1 + c2d1)]
+  # = ([a1 c1].[a2 c2] - [b1 d1].[b2 d2]) + i([a1 c1].[b2 d2] + [a2 c2].[b1 d1])
+  # = (real(v).real(k) - imag(v).imag(k)) + i(real(v).imag(k) + imag(v).real(k))
+  #
+  # With the result above, z = conv(t, k), where either t or k is complex, becomes:
+  #
+  #     real = conv(re(t), re(k)) - conv(im(t), im(k))
+  #     imag = conv(re(t), im(k)) + conv(im(t), re(k))
+  #     z = complex(real, imag)
+  defp to_operator(
+         :conv,
+         [operand, kernel, opts],
+         %{type: {:c, _} = output_type} = ans,
+         %{client: %EXLA.Client{platform: :cuda}} = state
+       ) do
+    real_type = Nx.Type.to_real(output_type)
+
+    operand = to_type(operand, output_type)
+    kernel = to_type(kernel, output_type)
+
+    operand_ts = Typespec.to_type(Value.get_typespec(operand), real_type)
+    kernel_ts = Typespec.to_type(Value.get_typespec(kernel), real_type)
+    part_ts = Typespec.to_type(expr_to_typespec(ans), real_type)
+
+    re_t = Value.real(operand, operand_ts)
+    im_t = Value.imag(operand, operand_ts)
+    re_k = Value.real(kernel, kernel_ts)
+    im_k = Value.imag(kernel, kernel_ts)
+
+    conv = &convolution(&1, &2, opts, state, part_ts)
+
+    real_part = Value.subtract(conv.(re_t, re_k), conv.(im_t, im_k), part_ts)
+    imag_part = Value.add(conv.(re_t, im_k), conv.(im_t, re_k), part_ts)
+
+    Value.complex(real_part, imag_part, expr_to_typespec(ans))
+  end
+
   defp to_operator(
          :conv,
          [operand, kernel, opts],
          ans,
          state
        ) do
-    padding = opts[:padding]
-    strides = opts[:strides]
-    input_dilation = opts[:input_dilation]
-    kernel_dilation = opts[:kernel_dilation]
-    feature_group_count = opts[:feature_group_size]
-    batch_group_count = opts[:batch_group_size]
-
     %{type: output_type} = ans
-
-    dimension_numbers =
-      {opts[:input_permutation], opts[:kernel_permutation], opts[:output_permutation]}
 
     # Ensure both types are floating
     operand = to_type(operand, output_type)
     kernel = to_type(kernel, output_type)
 
-    Value.convolution(
-      operand,
-      kernel,
-      strides,
-      padding,
-      input_dilation,
-      kernel_dilation,
-      dimension_numbers,
-      feature_group_count,
-      batch_group_count,
-      state.precision,
-      expr_to_typespec(ans)
-    )
+    convolution(operand, kernel, opts, state, expr_to_typespec(ans))
   end
 
   defp to_operator(
@@ -1177,6 +1251,17 @@ defmodule EXLA.Defn do
       |> Value.broadcast_in_dim(broadcast_axes(op_shape(on_false), shape), typespec)
 
     Value.select(pred, on_true, on_false, typespec)
+  end
+
+  defp to_operator(
+         :triangular_solve,
+         args,
+         %{type: {:f, 16}} = ans,
+         %{client: %EXLA.Client{platform: :cuda}} = state
+       ) do
+    :triangular_solve
+    |> to_operator(args, %{ans | type: {:f, 32}}, state)
+    |> to_type({:f, 16})
   end
 
   defp to_operator(:triangular_solve, [%Value{} = a, b, opts], %{type: type} = ans, _state) do
@@ -1789,6 +1874,51 @@ defmodule EXLA.Defn do
 
   defp get_token(%{__MODULE__ => outfeed}), do: outfeed.token
 
+  # The output of the last io_call lowered in the current region. Regions
+  # start from a fresh cache, so it never leaks into another function.
+  defp order_after_last_io_call(operands, cache) do
+    case cache do
+      %{{__MODULE__, :last_io_call} => %Value{} = last} ->
+        [_last | operands] = Value.optimization_barrier([last | operands])
+        operands
+
+      %{} ->
+        operands
+    end
+  end
+
+  defp put_last_io_call(cache, [%Value{} = output | _]),
+    do: Map.put(cache, {__MODULE__, :last_io_call}, output)
+
+  defp put_last_io_call(cache, _outputs), do: cache
+
+  # Lowers the io_calls of a region in the order they were defined, so that
+  # each one can wait for the previous one. Nested scopes lower their own.
+  defp lower_io_calls_in_order(expr, state, cache) do
+    {_seen, io_calls} = Composite.reduce(expr, {%{}, []}, &collect_io_calls/2)
+
+    io_calls
+    |> Enum.sort_by(fn %T{data: %Expr{args: [_, _, _, order]}} -> order end)
+    |> Enum.reduce(cache, fn io_call, cache ->
+      {_, cache} = recur_operator(io_call, state, cache)
+      cache
+    end)
+  end
+
+  # A cond runs only one branch, so its io_calls must stay inside the branch
+  defp collect_io_calls(%T{data: %Expr{id: id, op: :cond}}, {seen, io_calls}),
+    do: {Map.put(seen, id, true), io_calls}
+
+  defp collect_io_calls(%T{data: %Expr{id: id, op: op}} = t, {seen, io_calls}) do
+    if is_map_key(seen, id) do
+      {seen, io_calls}
+    else
+      acc = {Map.put(seen, id, true), if(op == :io_call, do: [t | io_calls], else: io_calls)}
+      {_, acc} = Tree.apply_args(t, :scope, acc, &{&1, collect_io_calls(&1, &2)})
+      acc
+    end
+  end
+
   defp get_outfeed(%{__MODULE__ => value}), do: value
 
   defp put_outfeed(cache, outfeed), do: %{cache | __MODULE__ => outfeed}
@@ -1904,7 +2034,8 @@ defmodule EXLA.Defn do
         expr
       end
 
-    {res, comp_cache} = recur_composite(expr, & &1, state, reset_token(cache, inner_token))
+    comp_cache = lower_io_calls_in_order(expr, state, reset_token(cache, inner_token))
+    {res, comp_cache} = recur_composite(expr, & &1, state, comp_cache)
 
     res =
       if type == :with_token do
@@ -1932,7 +2063,8 @@ defmodule EXLA.Defn do
   defp block_computation(description, args, expr, %{builder: %Function{}} = state, cache) do
     %Function{module: module, name: name} = subbuilder(state.builder, description)
 
-    arg_typespecs = Enum.map(args, &Value.get_typespec/1)
+    callback_pid_typespec = EXLA.Executable.callback_server_pid_typespec()
+    arg_typespecs = [callback_pid_typespec | Enum.map(args, &Value.get_typespec/1)]
     out_typespecs = container_to_typespecs(expr)
 
     outer_token = get_token(cache)
@@ -1956,16 +2088,19 @@ defmodule EXLA.Defn do
         {nil, args}
       end
 
+    [callback_pid_value | args] = args
     params = Enum.with_index(args, fn param, i -> {i, param} end)
 
     state = %{
       state
       | builder: function,
         params: Map.new(params),
-        scope_ids: Tree.scope_ids(expr)
+        scope_ids: Tree.scope_ids(expr),
+        callback_pid_value: callback_pid_value
     }
 
-    {res, comp_cache} = recur_composite(expr, state, reset_token(cache, inner_token))
+    comp_cache = lower_io_calls_in_order(expr, state, reset_token(cache, inner_token))
+    {res, comp_cache} = recur_composite(expr, state, comp_cache)
 
     if outer_token do
       Value.func_return(function, [get_token(comp_cache) | List.flatten(res)])
@@ -2257,6 +2392,25 @@ defmodule EXLA.Defn do
   defp op_type(%Value{} = op), do: Value.get_typespec(op).type
 
   defp op_shape(%Value{} = op), do: Value.get_typespec(op).shape
+
+  defp convolution(operand, kernel, opts, state, typespec) do
+    dimension_numbers =
+      {opts[:input_permutation], opts[:kernel_permutation], opts[:output_permutation]}
+
+    Value.convolution(
+      operand,
+      kernel,
+      opts[:strides],
+      opts[:padding],
+      opts[:input_dilation],
+      opts[:kernel_dilation],
+      dimension_numbers,
+      opts[:feature_group_size],
+      opts[:batch_group_size],
+      state.precision,
+      typespec
+    )
+  end
 
   defp to_type(%Value{} = op, type) do
     typespec = Value.get_typespec(op)

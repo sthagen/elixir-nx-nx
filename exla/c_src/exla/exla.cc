@@ -362,7 +362,7 @@ get_buffer_device_pointer(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client,
     // the old XLA-managed memory, avoiding double memory usage.
     auto shape = unwrap(buffer->buffer()->logical_on_device_shape());
     auto device = unwrap(client->client()->LookupDevice(
-        xla::PjRtGlobalDeviceId(buffer->device_id())));
+        xla::GlobalDeviceId(buffer->device_id())));
     auto memory_space = unwrap(device->default_memory_space());
 
     auto on_delete = [fd, ipc_ptr, device_size, handle_name]() {
@@ -429,7 +429,7 @@ fine::ResourcePtr<ExlaBuffer> create_buffer_from_device_pointer(
   }
 
   auto device = unwrap(
-      client->client()->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client->client()->LookupDevice(xla::GlobalDeviceId(device_id)));
   auto memory_space = unwrap(device->default_memory_space());
   auto buffer = unwrap(client->client()->CreateViewOfDeviceBuffer(
       ptr, shape, memory_space, on_delete_callback));
@@ -518,7 +518,7 @@ copy_buffer_to_device(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client,
   auto buffer = decode_exla_buffer(env, buffer_term);
 
   auto device = unwrap(
-      client->client()->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client->client()->LookupDevice(xla::GlobalDeviceId(device_id)));
 
   return unwrap(buffer->CopyToDevice(device));
 }
@@ -733,6 +733,22 @@ get_per_device_memory(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client) {
 }
 
 FINE_NIF(get_per_device_memory, 0);
+
+// The bytes that the allocator of each addressable device can use, for the
+// devices whose allocator reports a limit.
+std::map<int64_t, int64_t>
+get_memory_limits(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client) {
+  std::map<int64_t, int64_t> result;
+  for (auto device : client->client()->addressable_devices()) {
+    auto stats = device->GetAllocatorStats();
+    if (stats.ok() && stats->bytes_limit.has_value()) {
+      result[device->global_device_id().value()] = *stats->bytes_limit;
+    }
+  }
+  return result;
+}
+
+FINE_NIF(get_memory_limits, 0);
 
 int64_t callback_server_pid_size(ErlNifEnv *env) {
   (void)env;

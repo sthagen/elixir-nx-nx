@@ -518,13 +518,25 @@ defmodule Nx do
         [1.2, 2.3, 3.4, 4.5]
       >
 
-  The type can be explicitly given. Integers and floats
-  bigger than the given size overflow:
+  The type can be explicitly given:
+
+      iex> Nx.tensor([300, 301, 302], type: :s16)
+      #Nx.Tensor<
+        s16[3]
+        [300, 301, 302]
+      >
+
+  Integers that do not fit the type raise:
 
       iex> Nx.tensor([300, 301, 302], type: :s8)
+      ** (ArgumentError) the integer 300 does not fit in the type :s8, pass type: :s16 to hold it
+
+  Floats bigger than the given size overflow to infinity:
+
+      iex> Nx.tensor([1.0e300], type: :f32)
       #Nx.Tensor<
-        s8[3]
-        [44, 45, 46]
+        f32[1]
+        [Inf]
       >
 
   Mixed types give higher priority to floats:
@@ -823,6 +835,8 @@ defmodule Nx do
     tensor(arg, type, opts)
   end
 
+  defp infer_type([]), do: {:f, 32}
+
   defp infer_type([head | tail]) when is_list(tail) do
     Enum.reduce(tail, infer_type(head), &Nx.Type.merge(infer_type(&1), &2))
   end
@@ -847,6 +861,7 @@ defmodule Nx do
   defp tensor(false, type, opts), do: tensor(0, type, opts)
 
   defp tensor(arg, type, opts) when is_number(arg) do
+    Nx.Type.check_integer!(type, arg)
     names = Nx.Shape.named_axes!(opts[:names], {})
     {backend, backend_options} = backend_from_options!(opts) || default_backend()
     backend.constant(%T{shape: {}, type: type, names: names}, arg, backend_options)
@@ -872,11 +887,6 @@ defmodule Nx do
 
   defp tensor(arg, type, opts) when is_list(arg) do
     {shape, data} = flatten_list(arg, type)
-
-    if data == "" do
-      raise "cannot build empty tensor"
-    end
-
     names = Nx.Shape.named_axes!(opts[:names], shape)
     {backend, backend_options} = backend_from_options!(opts) || default_backend()
     backend.from_binary(%T{shape: shape, type: type, names: names}, data, backend_options)
@@ -926,6 +936,7 @@ defmodule Nx do
        when is_number(number)
        when is_struct(number, Complex)
        when number in @non_finite do
+    Nx.Type.check_integer!(type, number)
     number_to_binary(number, type)
   end
 
@@ -1044,6 +1055,9 @@ defmodule Nx do
   The mark applies to the argument only. Whatever a function returns belongs
   to its caller, who has not asked to donate it, so results are never
   donatable, not even when the result is a donated argument returned as is.
+
+  `Nx.Defn.Evaluator` also marks intermediate values at their last use, for
+  backends that run operations eagerly.
 
   ## Examples
 
@@ -2053,10 +2067,6 @@ defmodule Nx do
     {_, size} = type = Nx.Type.normalize!(type)
     dim = div(Kernel.bit_size(binary), size)
 
-    if binary == "" do
-      raise ArgumentError, "cannot build an empty tensor"
-    end
-
     if rem(Kernel.bit_size(binary), size) != 0 do
       raise ArgumentError, "binary does not match the given size"
     end
@@ -2152,6 +2162,7 @@ defmodule Nx do
   def to_tensor(number) when is_number(number) or number in [:infinity, :neg_infinity, :nan] do
     {backend, options} = default_backend()
     type = Nx.Type.infer(number)
+    Nx.Type.check_integer!(type, number)
     out = %T{shape: {}, type: type, names: []}
     backend.constant(out, number, options)
   end
@@ -3394,7 +3405,7 @@ defmodule Nx do
   defp tile_valid_repetitions?(reps) when not is_list(reps), do: false
 
   defp tile_valid_repetitions?(reps) do
-    Enum.all?(reps, &(is_integer(&1) and &1 >= 1))
+    Enum.all?(reps, &(is_integer(&1) and &1 >= 0))
   end
 
   @doc """
@@ -7389,13 +7400,32 @@ defmodule Nx do
   Executes an extensible computation block.
 
   `struct` identifies the block and carries static configuration. `args` is a
-  list of runtime inputs and `output` is the output template. The default
+  list of runtime inputs and `output` is the output template. Each input is a
+  tensor or a container of tensors, such as a tuple or a map, followed by
+  optional keyword lists. A block with many inputs can group them into one
+  container instead of listing each as a separate argument. The default
   implementation `fun` receives the struct first and then each argument in
   order (`apply(fun, [struct | args])`).
 
   The backend’s `c:Nx.Backend.block/4` receives `struct`, `output`, `args`, and `fun`, and
   should either run a native implementation or invoke the default as
   `apply(fun, [struct | args])`.
+
+  ## Examples
+
+      iex> defmodule ScaleShift do
+      ...>   defstruct []
+      ...> end
+      iex> x = Nx.tensor([1.0, 2.0, 3.0])
+      iex> weights = {Nx.tensor([2.0, 3.0, 4.0]), Nx.tensor(0.5)}
+      iex> Nx.block(struct(ScaleShift), [x, weights], nil, fn _struct, x, {scale, bias} ->
+      ...>   Nx.add(Nx.multiply(x, scale), bias)
+      ...> end)
+      #Nx.Tensor<
+        f32[3]
+        [2.5, 6.5, 12.5]
+      >
+
   """
   @doc type: :element
   def block(struct, args, output, fun) when is_list(args) do
@@ -7406,7 +7436,8 @@ defmodule Nx do
             "Nx.block/4 expected a default fun/#{arity} for #{length(args)} argument(s), got: #{inspect(fun)}"
     end
 
-    backend = Nx.Shared.list_impl!(args)
+    {tensor_args, _opts} = Enum.split_while(args, &(not is_list(&1)))
+    backend = tensor_args |> Nx.Defn.Composite.flatten_list() |> Nx.Shared.list_impl!()
     backend.block(struct, output, args, fun)
   end
 
@@ -7682,11 +7713,13 @@ defmodule Nx do
   `pred` and returning either the corresponding element from
   `on_true` or `on_false`.
 
-  `pred` must either be `1` or `0` or a tensor of predicates
-  with a shape that matches the largest shape between `s1` or `s2`.
+  All three inputs broadcast against each other. The output shape
+  is the broadcast of `pred`, `on_true`, and `on_false`.
 
-  If the shape of `on_true` or `on_false` do not match the shape of
-  `pred`, attempts to broadcast both so they match the shape of `pred`.
+  When `pred` is a scalar, the output names merge the names of
+  `on_true` and `on_false`. Otherwise, the output names come from
+  `pred`, and the names of `on_true` and `on_false` are ignored.
+  The axes that `pred` does not have get no name.
 
   ## Examples
 
@@ -7735,6 +7768,20 @@ defmodule Nx do
       #Nx.Tensor<
         s32[x: 5]
         [2, 3, 2, 7, 2]
+      >
+
+  `pred` can be of a shape different than that of `on_true` and of `on_false` and will broadcast:
+
+      iex> pred = Nx.tensor([[1], [0]], type: :u8)
+      iex> on_true = Nx.tensor([[10, 20, 30], [40, 50, 60]])
+      iex> on_false = Nx.tensor([[1, 2, 3], [4, 5, 6]])
+      iex> Nx.select(pred, on_true, on_false)
+      #Nx.Tensor<
+        s32[2][3]
+        [
+          [10, 20, 30],
+          [4, 5, 6]
+        ]
       >
 
   If the tensor has other values, any non-zero value is considered true:
@@ -7812,7 +7859,6 @@ defmodule Nx do
   @doc type: :element
   def select(pred, on_true, on_false) do
     %T{shape: pred_shape} = pred = to_tensor(pred)
-
     [pred, on_true, on_false] = broadcast_vectors([pred, on_true, on_false], align_ranks: true)
 
     %T{vectorized_axes: vectorized_axes} = pred
@@ -7823,42 +7869,29 @@ defmodule Nx do
 
     output_type = binary_type(on_true, on_false)
 
-    {output_shape, output_names} =
-      if pred_shape == {} do
-        Nx.Shape.binary_broadcast(on_true.shape, on_true.names, on_false.shape, on_false.names)
-      else
-        {pred.shape, pred.names}
-      end
+    # A non-scalar pred gives the output names, so the names of on_true and on_false are ignored.
+    names_of = fn %T{shape: shape, names: names} ->
+      if pred_shape == {}, do: names, else: List.duplicate(nil, tuple_size(shape))
+    end
 
-    _ =
-      Nx.Shape.broadcast!(
+    {shape, names} =
+      Nx.Shape.binary_broadcast(
         on_true.shape,
-        output_shape,
-        Nx.Shape.broadcast_axes(on_true.shape, output_shape)
+        names_of.(on_true),
+        on_false.shape,
+        names_of.(on_false)
       )
 
-    _ =
-      Nx.Shape.broadcast!(
-        on_false.shape,
-        output_shape,
-        Nx.Shape.broadcast_axes(on_false.shape, output_shape)
-      )
+    {output_shape, output_names} =
+      Nx.Shape.binary_broadcast(pred.shape, pred.names, shape, names)
 
     out = %{pred | shape: output_shape, type: output_type, names: output_names}
 
-    if vectorized_axes != [] do
-      pred =
-        if pred.shape != output_shape do
-          broadcast(pred, output_shape)
-        else
-          pred
-        end
+    # Backends take a scalar pred, which selects a whole input, or a pred of the output shape.
+    pred = if pred.shape in [{}, output_shape], do: pred, else: broadcast(pred, output_shape)
+    result = impl!(pred, on_true, on_false).select(out, pred, on_true, on_false)
 
-      result = impl!(pred, on_true, on_false).select(out, pred, on_true, on_false)
-      vectorize(result, vectorized_axes)
-    else
-      impl!(pred, on_true, on_false).select(out, pred, on_true, on_false)
-    end
+    if vectorized_axes != [], do: vectorize(result, vectorized_axes), else: result
   end
 
   @doc """
@@ -9085,9 +9118,9 @@ defmodule Nx do
         [32, 28, 24, 16]
       >
 
-      iex> Nx.count_leading_zeros(Nx.tensor([0xF0000000, 0x0F000000], names: [:x]))
+      iex> Nx.count_leading_zeros(Nx.tensor([0xF0000000, 0x0F000000], type: :u32, names: [:x]))
       #Nx.Tensor<
-        s32[x: 2]
+        u32[x: 2]
         [0, 4]
       >
 
@@ -9097,7 +9130,7 @@ defmodule Nx do
         [64, 60, 56, 48]
       >
 
-      iex> Nx.count_leading_zeros(Nx.tensor([0, 0xF, 0xFF, 0xFFFF], type: :s16, names: [:x]))
+      iex> Nx.count_leading_zeros(Nx.tensor([0, 0xF, 0xFF, -1], type: :s16, names: [:x]))
       #Nx.Tensor<
         s16[x: 4]
         [16, 12, 8, 0]
@@ -17873,7 +17906,7 @@ defmodule Nx do
   """
   @doc type: :element
   def log2(tensor) do
-    divide(log(tensor), log(2))
+    log(tensor, 2)
   end
 
   @doc """
@@ -17895,7 +17928,7 @@ defmodule Nx do
   """
   @doc type: :element
   def log10(tensor) do
-    divide(log(tensor), log(10))
+    log(tensor, 10)
   end
 
   @doc """
@@ -17916,12 +17949,18 @@ defmodule Nx do
       >
   """
   @doc type: :element
-  def log(tensor, base) do
-    if is_number(base) and (base <= 0 or base == 1) do
+  def log(tensor, base) when is_number(base) do
+    if base <= 0 or base == 1 do
       raise ArgumentError,
             "expected base to be greater than 0 and different than 1, got: #{inspect(base)}"
     end
 
+    logarithm = log(tensor)
+    base_tensor = Nx.tensor(base, type: logarithm.type)
+    divide(logarithm, log(base_tensor))
+  end
+
+  def log(tensor, base) do
     divide(log(tensor), log(base))
   end
 
@@ -17994,7 +18033,7 @@ defmodule Nx do
     opts = Keyword.validate!(opts, [:type])
 
     type = Nx.Type.normalize!(opts[:type] || binary_type(tensor, value))
-    value = to_tensor(value)
+    value = value |> literal_tensor(type) |> to_tensor()
 
     %{shape: shape, names: names} = devectorize(tensor)
 

@@ -344,7 +344,7 @@ defmodule EXLA.Defn.ExprTest do
 
     test "negate" do
       for t <- [
-            Nx.tensor([-1, 0, 1], type: {:u, 8}),
+            Nx.tensor([255, 0, 1], type: {:u, 8}),
             Nx.tensor([-1, 0, 1]),
             Nx.tensor([-1.0, 1.0])
           ] do
@@ -852,6 +852,54 @@ defmodule EXLA.Defn.ExprTest do
 
       assert_all_close(left, Nx.sin(input))
       assert_all_close(right, Nx.cos(input))
+    end
+
+    defmodule ContainerBlock do
+      defstruct []
+    end
+
+    test "compiles a container argument with a vectorized entry" do
+      left = Nx.tensor([[0.0, 1.0], [2.0, 3.0]]) |> Nx.vectorize(:batch)
+      right = Nx.tensor([0.5, 1.5])
+
+      fun = fn pair ->
+        Nx.block(%ContainerBlock{}, [pair], nil, fn _, {left, right} ->
+          Nx.add(Nx.sin(left), Nx.cos(right))
+        end)
+      end
+
+      assert_all_close(EXLA.jit_apply(fun, [{left, right}]), Nx.add(Nx.sin(left), Nx.cos(right)))
+
+      {grad_left, grad_right} =
+        EXLA.jit_apply(fn pair -> Nx.Defn.grad(pair, &Nx.sum(fun.(&1))) end, [{left, right}])
+
+      {expected_left, expected_right} =
+        EXLA.jit_apply(
+          fn pair ->
+            Nx.Defn.grad(pair, fn {left, right} -> Nx.sum(Nx.add(Nx.sin(left), Nx.cos(right))) end)
+          end,
+          [{left, right}]
+        )
+
+      assert_all_close(grad_left, expected_left)
+      assert_all_close(grad_right, expected_right)
+    end
+
+    test "compiles a container with more tensors than a function can take as arguments" do
+      count = 300
+      tensors = List.to_tuple(Enum.map(1..count, &Nx.tensor(&1 * 1.0)))
+
+      result =
+        EXLA.jit_apply(
+          fn tensors ->
+            Nx.block(%ContainerBlock{}, [tensors], nil, fn _, tensors ->
+              tensors |> Tuple.to_list() |> Nx.stack() |> Nx.sum()
+            end)
+          end,
+          [tensors]
+        )
+
+      assert_equal(result, Nx.tensor(count * (count + 1) / 2))
     end
 
     test "differentiates a nonlinear expression through a vectorized block" do
@@ -1382,6 +1430,23 @@ defmodule EXLA.Defn.ExprTest do
 
     test "ignores metadata nodes" do
       assert_equal(add_with_stop_grad(1, 2), Nx.tensor(3))
+    end
+
+    deftransformp with_barrier(container) do
+      Nx.Defn.Expr.metadata(container, %{barrier: true, inspect: :barrier})
+    end
+
+    defn barrier_sum(x) do
+      {input, sine} = with_barrier({x, Nx.sin(x)})
+      Nx.sum(input * Nx.exp(sine))
+    end
+
+    test "lowers a barrier key to an optimization barrier" do
+      x = Nx.tensor([0.1, 0.5, -1.0])
+      assert_all_close(barrier_sum(x), evaluate(&barrier_sum/1, [x]))
+
+      %{mlir_module: mlir_module} = EXLA.to_mlir_module(&barrier_sum/1, [x])
+      assert mlir_module =~ "stablehlo.optimization_barrier"
     end
   end
 
@@ -4127,6 +4192,13 @@ defmodule EXLA.Defn.ExprTest do
         atol: 1.0e-5,
         rtol: 1.0e-2
       )
+    end
+
+    defn svd_thin(t), do: Nx.LinAlg.svd(t, full_matrices?: false)
+
+    test "svd (thin, rank deficient matrix)" do
+      assert {_u, s, _vt} = svd_thin(Nx.iota({5, 4}))
+      assert_all_close(s, Nx.tensor([49.6337, 2.5485, 0.0, 0.0]))
     end
   end
 

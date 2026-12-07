@@ -1,16 +1,31 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 (2026-11-27)
+
+### Enhancements
+
+  * [Nx.Defn.Evaluator] Mark values as donatable at their last use, so backends that run operations eagerly can reuse their buffers
+  * [Nx] Accept containers of tensors as `Nx.block/4` arguments
 
 ### Bug fixes
 
+  * [Nx.Defn] Raise when the function given to a block reads a tensor from the enclosing scope instead of returning wrong results
+  * [Nx.Defn] Apply gradients for operations that create constants inside blocks
+  * [Nx.Defn] Preserve tensor dimensions that match vectorized axis sizes in conditional gradients
+  * [Nx.Defn] Avoid counting gradient contributions twice when differentiating conditionals
+  * [Nx.Defn] Pass gradients through metadata nodes on tuples
   * [Nx] Read Elixir number literals at the precision of element-wise binary operations
+  * [Nx] Raise when an integer does not fit the type of a tensor created with `Nx.tensor/2`, `Nx.to_tensor/1` or a `defn` literal, instead of wrapping it
   * [Nx.Defn] Return finite gradients for `Nx.sigmoid/1` at very negative and non-finite inputs
+  * [Nx.Defn] Keep vectorized entries apart in `Nx.block/4` under `jit`
   * [Nx] Make `Nx.Type.merge/2` independent of argument order for `:f8_e4m3fn`, and raise when merging it with `:f8`
   * [Nx] Keep the `:f8_e4m3fn` type in element-wise binary operations with a number, instead of returning `:f32`
   * [Nx] Support `:f8_e4m3fn` in `Nx.Type.cast_number!/2`
   * [Nx.Constants] Return the correct `:f8_e4m3fn` values from `epsilon/2`, `pi/2`, `e/2` and `euler_gamma/2`
   * [Nx.BinaryBackend] Pad in the merged type of the tensor and the pad value in `Nx.pad/3`
+  * [Nx.Defn.Evaluator] Evaluate expressions used by both a `cond` predicate and its branches once, instead of again when the predicate is false
+  * [Nx] Keep the input type in `Nx.log2/1`, `Nx.log10/1` and `Nx.log/2` with a number base, instead of returning f32 for every float type narrower than f32, and compute them at f64 precision for f64 input
+  * [Nx.LinAlg] Keep the input type in `Nx.LinAlg.invert/1` for f16 and bf16 matrices, instead of returning f32
 
 ## v1.0.0 (2026-09-10)
 

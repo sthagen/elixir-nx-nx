@@ -1,15 +1,18 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 (2026-11-27)
 
 ### Enhancements
 
   * Add `EXLA.to_executable/3` to compile a function and return the executable without running it
   * Add `EXLA.Executable.memory_stats/1`, `optimized_hlo/1` and `cost_analysis/1` to inspect a compiled executable
+  * Lower metadata nodes with a `barrier: true` key to optimization barriers
 
 ### Bug fixes
 
+  * Do not donate the inputs of eager `EXLA.Backend` operations, which raised for donatable tensors passed to operations that change their shape
   * Compile every `Nx.block/4` body on its own instead of sharing one compiled body between blocks with the same struct and argument shapes
+  * Support f16 in `Nx.LinAlg.triangular_solve/3` on CUDA, which raised "Invalid type for triangular solve"
 
 ## v1.0.0 (2026-09-10)
 

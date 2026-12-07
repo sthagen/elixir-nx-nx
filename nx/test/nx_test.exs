@@ -815,10 +815,13 @@ defmodule NxTest do
              """
     end
 
-    test "cannot build an empty tensor" do
-      assert_raise(ArgumentError, "cannot build an empty tensor", fn ->
-        Nx.from_binary(<<>>, {:f, 64})
-      end)
+    test "an empty tensor" do
+      assert inspect(Nx.from_binary(<<>>, {:f, 64})) == """
+             #Nx.Tensor<
+               f64[0]
+               []
+             >\
+             """
     end
 
     test "all dimensions named" do
@@ -1519,6 +1522,13 @@ defmodule NxTest do
     end
   end
 
+  describe "fill/3" do
+    test "creates an integer value in the type of the result" do
+      t = Nx.tensor([1, 2], type: :s64)
+      assert Nx.fill(t, 2 ** 40) == Nx.tensor([2 ** 40, 2 ** 40], type: :s64)
+    end
+  end
+
   describe "tensor/2" do
     test "with non-finite" do
       assert Nx.tensor(:neg_infinity) == Nx.Constants.neg_infinity()
@@ -1526,10 +1536,41 @@ defmodule NxTest do
       assert Nx.tensor(:nan) == Nx.Constants.nan()
     end
 
-    test "raises for empty list" do
-      assert_raise(ArgumentError, "invalid value given to Nx.tensor/1, got: []", fn ->
-        Nx.tensor([])
-      end)
+    test "keeps integers at the bounds of the type" do
+      for {value, type} <- [{2 ** 31 - 1, :s32}, {-(2 ** 31), :s32}, {255, :u8}, {0, :u8}] do
+        assert Nx.to_number(Nx.tensor(value, type: type)) == value
+      end
+
+      assert Nx.type(Nx.tensor([2 ** 31 - 1, -(2 ** 31)])) == {:s, 32}
+    end
+
+    test "raises when an integer does not fit the type" do
+      assert_raise ArgumentError,
+                   "the integer 2147483648 does not fit in the type :s32, pass type: :s64 to hold it",
+                   fn -> Nx.tensor(2 ** 31) end
+
+      assert_raise ArgumentError, ~r/the integer -2147483649 does not fit in the type :s32/, fn ->
+        Nx.tensor([1, -(2 ** 31) - 1])
+      end
+
+      assert_raise ArgumentError, ~r/the integer 256 does not fit in the type :u8/, fn ->
+        Nx.tensor(256, type: :u8)
+      end
+
+      assert_raise ArgumentError, ~r/the integer -1 does not fit in the type :u32/, fn ->
+        Nx.tensor([0, -1], type: :u32)
+      end
+
+      assert_raise ArgumentError,
+                   ~r/the integer 1099511627776 does not fit in the type :s32/,
+                   fn ->
+                     Nx.Defn.jit(fn -> 2 ** 40 end).()
+                   end
+    end
+
+    test "builds a zero-size f32 tensor from an empty list" do
+      assert Nx.shape(Nx.tensor([])) == {0}
+      assert Nx.type(Nx.tensor([])) == {:f, 32}
     end
 
     test "raises for non-numeric list" do
@@ -1559,10 +1600,8 @@ defmodule NxTest do
   end
 
   describe "from_binary/3" do
-    test "raises for empty bitstring" do
-      assert_raise(ArgumentError, "cannot build an empty tensor", fn ->
-        Nx.from_binary("", {:u, 32})
-      end)
+    test "builds a zero-size tensor from an empty bitstring" do
+      assert Nx.shape(Nx.from_binary("", {:u, 32})) == {0}
     end
 
     test "round-trips sub-byte tensors whose binary is not byte-aligned" do
@@ -2383,6 +2422,58 @@ defmodule NxTest do
   describe "sign/1" do
     test "returns NaN for NaN" do
       assert Nx.sign(Nx.tensor([:nan, -2.0, 0.0, 2.0])) == Nx.tensor([:nan, -1.0, 0.0, 1.0])
+    end
+  end
+
+  describe "log2/1" do
+    test "equals log/2 with base 2" do
+      for type <- [f: 16, f: 64, c: 64] do
+        t = Nx.tensor([2, 8, 1024], type: type)
+        assert Nx.log2(t) == Nx.log(t, 2)
+      end
+    end
+  end
+
+  describe "log10/1" do
+    test "equals log/2 with base 10" do
+      for type <- [f: 16, f: 64, c: 64] do
+        t = Nx.tensor([10, 100, 1000], type: type)
+        assert Nx.log10(t) == Nx.log(t, 10)
+      end
+    end
+  end
+
+  describe "log/2" do
+    test "keeps the input tensor's type when given a number base" do
+      for type <- [f: 8, f8_e4m3fn: 8, f: 16, bf: 16, f: 32, f: 64, c: 64, c: 128] do
+        t = Nx.tensor([3, 9], type: type)
+        assert Nx.type(Nx.log(t, 3)) == type
+      end
+    end
+
+    test "keeps the input tensor's f64 precision when given a number base" do
+      t = Nx.tensor([2.0, 8.0, 1024.0], type: :f64)
+
+      assert_all_close(Nx.log(t, 2), Nx.tensor([1.0, 3.0, 10.0], type: :f64),
+        atol: 1.0e-15,
+        rtol: 1.0e-15
+      )
+    end
+
+    test "merges types with a tensor base" do
+      t = Nx.tensor([4.0, 8.0])
+      result = Nx.log(t, Nx.tensor(2.0, type: :f64))
+
+      assert Nx.type(result) == {:f, 64}
+      assert_all_close(result, Nx.tensor([2.0, 3.0], type: :f64))
+    end
+
+    test "raises for a base that is not greater than 0 and different than 1" do
+      for base <- [0, -2, 1] do
+        assert_raise ArgumentError,
+                     "expected base to be greater than 0 and different than 1, got: #{inspect(base)}",
+                     fn -> Nx.log(Nx.tensor([2.0]), base) end
+      end
     end
   end
 
@@ -3430,6 +3521,37 @@ defmodule NxTest do
   end
 
   describe "select" do
+    # pred is smaller than the output, and on_false is smaller than, larger than or equal to
+    # on_true.
+    test "broadcasts a smaller pred, vectorized or not" do
+      pred = Nx.tensor([[1], [0]], type: :u8)
+      vectorized_pred = Nx.tensor([[[1], [0]], [[0], [1]]], type: :u8) |> Nx.vectorize(:x)
+
+      for {on_true, on_false, expected, expected_vectorized} <- [
+            {[[10, 20, 30], [40, 50, 60]], [1, 2, 3], [[10, 20, 30], [1, 2, 3]],
+             [[[10, 20, 30], [1, 2, 3]], [[1, 2, 3], [40, 50, 60]]]},
+            {[10, 20, 30], [[1, 2, 3], [4, 5, 6]], [[10, 20, 30], [4, 5, 6]],
+             [[[10, 20, 30], [4, 5, 6]], [[1, 2, 3], [10, 20, 30]]]},
+            {[[10, 20, 30], [40, 50, 60]], [[1, 2, 3], [4, 5, 6]], [[10, 20, 30], [4, 5, 6]],
+             [[[10, 20, 30], [4, 5, 6]], [[1, 2, 3], [40, 50, 60]]]}
+          ] do
+        on_true = Nx.tensor(on_true)
+        on_false = Nx.tensor(on_false)
+
+        assert_equal(Nx.select(pred, on_true, on_false), Nx.tensor(expected))
+
+        assert_equal(
+          Nx.select(vectorized_pred, on_true, on_false),
+          expected_vectorized |> Nx.tensor() |> Nx.vectorize(:x)
+        )
+      end
+    end
+
+    test "takes the names from a non-scalar pred" do
+      pred = Nx.tensor([1, 0, 1], type: :u8, names: [:y])
+      assert Nx.select(pred, Nx.iota({2, 3}, names: [:x, :z]), 0).names == [nil, :y]
+    end
+
     test "works with vectorized scalar pred" do
       pred = Nx.tensor([0, 1]) |> Nx.vectorize(x: 2)
       on_true = Nx.tensor([[0, 1, 2]])
